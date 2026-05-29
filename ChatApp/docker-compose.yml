@@ -1,0 +1,223 @@
+
+services:
+  frontend:
+    container_name: client
+
+    # Build từ Dockerfile trong thư mục frontend/
+    build:
+      context: ./frontend          # Docker build context — chỉ gửi thư mục này tới daemon
+      dockerfile: Dockerfile       # Tên Dockerfile
+      target: development          # Chọn stage: "development" | "production"
+      args:
+        # Build arguments truyền vào Dockerfile (nếu cần)
+        NODE_ENV: development
+
+    ports:
+      - "${FRONTEND_PORT}:5173"
+
+    volumes:
+      - ./frontend:/app                        # Bind mount: source code realtime sync
+      - frontend-node-modules:/app/node_modules  # Named volume: isolate node_modules
+
+    # Environment variables truyền vào container
+    environment:
+      - NODE_ENV=${NODE_ENV}
+      - VITE_API_URL=${VITE_API_URL}
+      - VITE_APP_NAME=${VITE_APP_NAME}
+      # Vite HMR polling — cần thiết trên Docker volumes (macOS/Windows filesystem events không reliable)
+      - CHOKIDAR_USEPOLLING=true
+      - WATCHPACK_POLLING=true
+
+    # Restart policy:
+    # "unless-stopped": tự restart nếu crash, KHÔNG restart nếu user chủ động stop
+    # Các option khác: "no" | "always" | "on-failure"
+    restart: unless-stopped
+
+    # Phụ thuộc: frontend chỉ start sau khi backend healthy
+    # Không bắt buộc, nhưng tốt cho UX khi spin up lần đầu
+    depends_on:
+      backend:
+        condition: service_healthy   # Chờ backend pass healthcheck
+
+    # Network: frontend chỉ cần nói chuyện với backend
+    networks:
+      - app-network
+
+    # Giới hạn tài nguyên — tránh một service chiếm hết RAM/CPU
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+
+  # ===========================================================================
+  # SERVICE: BACKEND
+  # Node.js + Express + TypeScript
+  # ===========================================================================
+  backend:
+    container_name: server
+
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: development
+
+    ports:
+      - "${BACKEND_PORT:-5000}:5000"
+
+    volumes:
+      # Source code sync realtime
+      - ./backend:/app
+
+      # Giữ node_modules bên trong container
+      - backend-node-modules:/app/node_modules
+
+      # Logs persistence
+      - backend-logs:/app/logs
+
+    env_file:
+      - ./backend/.env
+
+    environment:
+      NODE_ENV: development
+      PORT: 5000
+
+      # QUAN TRỌNG:
+      # dùng tên service mongodb
+      MONGODB_URI: mongodb://root:123456@mongodb:27017/chatapp?authSource=admin
+
+      CHOKIDAR_USEPOLLING: "true"
+
+    restart: unless-stopped
+
+    depends_on:
+      mongodb:
+        condition: service_healthy
+
+    networks:
+      - app-network
+      - db-network
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+    command: npm run dev
+
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+
+  # ===========================================================================
+  # SERVICE: MONGODB
+  # Database chính — isolated hoàn toàn trong db-network
+  # ===========================================================================
+  mongodb:
+    container_name: mongodb
+
+    image: mongo:7.0
+
+    ports:
+      - "${MONGO_PORT:-27017}:27017"
+
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+      MONGO_INITDB_DATABASE: ${MONGO_DB_NAME}
+
+    volumes:
+      # Database persistence
+      - mongodb-data:/data/db
+
+      # MongoDB configs
+      - mongodb-config:/data/configdb
+
+    # Optional init scripts
+    # - ./backend/scripts/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+
+    restart: unless-stopped
+
+    networks:
+      - db-network
+
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "mongosh --quiet --eval \"db.adminCommand('ping').ok\" --username ${MONGO_ROOT_USERNAME} --password ${MONGO_ROOT_PASSWORD} --authenticationDatabase admin | grep 1"
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+    command:
+      [
+        "mongod",
+        "--bind_ip_all",
+        "--wiredTigerCacheSizeGB",
+        "0.5"
+      ]
+
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+
+# - app-network: frontend + backend giao tiếp
+# - db-network: backend + mongodb (frontend KHÔNG có trong network này)
+networks:
+  app-network:
+    # bridge là driver mặc định — tạo virtual network riêng trên host
+    driver: bridge
+    name: app-network
+
+  db-network:
+    driver: bridge
+    name: db-network
+    # internal: true → không có kết nối ra internet từ network này (security hardening)
+    internal: true
+
+# Named volumes được quản lý bởi Docker daemon
+# Data tồn tại ngay cả khi container bị xóa (docker compose down)
+# Chỉ mất khi: docker compose down -v (xóa cả volumes)
+volumes:
+  # Database data — quan trọng nhất, backup thường xuyên trong production
+  mongodb-data:
+    driver: local
+    name: mongodb-data
+
+  # MongoDB config
+  mongodb-config:
+    driver: local
+    name: mongodb-config
+
+  # Backend application logs — dùng với log rotation hoặc ship sang ELK/Loki
+  backend-logs:
+    driver: local
+    name: backend-logs
+
+  # node_modules isolation cho frontend (tránh conflict host ↔ container)
+  frontend-node-modules:
+    driver: local
+    name: frontend-node-modules
+
+  # node_modules isolation cho backend
+  backend-node-modules:
+    driver: local
+    name: backend-node-modules
